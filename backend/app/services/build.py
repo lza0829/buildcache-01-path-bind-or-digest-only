@@ -1,6 +1,13 @@
 from __future__ import annotations
 from app.db import db
 from app.services.common import now, row, rows
+from app.services.keymode import (
+    MODE_DIGEST,
+    MODE_PATH,
+    DESCRIPTION,
+    normalize_mode,
+    resolve_key,
+)
 
 
 def overview(project_id: int = 1) -> dict:
@@ -42,16 +49,37 @@ def list_changes(project_id: int) -> list[dict]:
         )
 
 
-def add_change(project_id: int, path: str, digest: str) -> dict:
+def add_change(
+    project_id: int,
+    path: str,
+    digest: str,
+    module_id: int | None = None,
+    module_name: str = "",
+) -> dict:
+    path = (path or "").strip()
+    digest = (digest or "").strip()
     with db() as conn:
+        mname = (module_name or "").strip()
+        mid = module_id
+        if mid is not None:
+            m = conn.execute(
+                "SELECT * FROM modules WHERE id=? AND project_id=?", (mid, project_id)
+            ).fetchone()
+            if m:
+                mname = m["name"]
+                mid = m["id"]
+            else:
+                mid = None
         cur = conn.execute(
-            "INSERT INTO changes(project_id, path, digest, state, at) VALUES (?,?,?,?,?)",
-            (project_id, path, digest, "待编", now()),
+            "INSERT INTO changes(project_id, path, digest, module_id, module_name, state, at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (project_id, path, digest, mid, mname, "待编", now()),
         )
         cid = cur.lastrowid
+        tag = f"（{mname}）" if mname else ""
         conn.execute(
             "INSERT INTO events(project_id, kind, detail, at) VALUES (?,?,?,?)",
-            (project_id, "变更", f"{path}:{digest}", now()),
+            (project_id, "变更", f"{path}:{digest}{tag}", now()),
         )
         return row(conn.execute("SELECT * FROM changes WHERE id=?", (cid,)).fetchone())
 
@@ -88,48 +116,101 @@ def list_artifacts(project_id: int) -> list[dict]:
 
 def get_policy() -> dict:
     with db() as conn:
-        return row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
+        pol = row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
+        pol["听法说明"] = DESCRIPTION.get(pol.get("key_mode") or MODE_DIGEST, "")
+        return pol
 
 
 def set_policy(**kwargs) -> dict:
-    allowed = {"max_entries", "ttl_min", "auto_invalidate", "freeze"}
+    allowed = {"max_entries", "ttl_min", "auto_invalidate", "freeze", "key_mode"}
     fields = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
+    if "key_mode" in fields:
+        fields["key_mode"] = normalize_mode(fields["key_mode"])
     if not fields:
         return get_policy()
-    sets = ", ".join(f"{k}=?" for k in fields)
     with db() as conn:
+        old = row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
+        sets = ", ".join(f"{k}=?" for k in fields)
         conn.execute(f"UPDATE policy SET {sets} WHERE id=1", tuple(fields.values()))
+        new = row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
+        # 台账读事件序必须能看出拨杆是否真的换档、换成哪一档。
+        parts: list[str] = []
+        if "key_mode" in fields and old.get("key_mode") != fields["key_mode"]:
+            parts.append(f"键听法拨杆 {old.get('key_mode') or MODE_DIGEST} → {fields['key_mode']}")
+        label_map = {
+            "max_entries": ("上限条数", old.get("max_entries")),
+            "ttl_min": ("TTL分钟", old.get("ttl_min")),
+            "auto_invalidate": ("自动作废", old.get("auto_invalidate")),
+            "freeze": ("冻结", old.get("freeze")),
+        }
+        for k, (label, old_v) in label_map.items():
+            if k in fields and str(old_v) != str(fields[k]):
+                parts.append(f"{label} {old_v}→{fields[k]}")
+        if not parts:
+            parts.append("策钉保存（无值变化）")
         conn.execute(
             "INSERT INTO events(project_id, kind, detail, at) VALUES (1, '策钉', ?, ?)",
-            (str(fields), now()),
+            ("；".join(parts), now()),
         )
-        return row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
+        out = dict(new)
+        out["听法说明"] = DESCRIPTION.get(new.get("key_mode") or MODE_DIGEST, "")
+        return out
 
 
-def decide_hit(project_id: int, key_digest: str, force_miss: bool = False) -> dict:
+def decide_hit(
+    project_id: int,
+    key_digest: str,
+    force_miss: bool = False,
+    path: str | None = None,
+    digest: str | None = None,
+) -> dict:
+    """命中判：按策钉页当前听法解析有效键，再在本工程键空间内裁决。
+
+    - 绑路径：有效键 = 路径 ‖ 摘要，异路径同摘要互不复用；
+    - 只认摘要：有效键 = 摘要，同摘要异路径命中同一格；
+    - 只有裸键（旧契约/半编收口）：裸键即键，归因「原始键」，不掺听法。
+    """
     with db() as conn:
         pol = row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
+        mode_now = pol.get("key_mode") or MODE_DIGEST
         if pol.get("freeze") == "是":
-            return {"结果": "冻结拒裁", "命中": "否", "说明": "策钉冻结中"}
+            return {
+                "结果": "冻结拒裁",
+                "命中": "否",
+                "说明": "策钉冻结中，未裁决也未落格",
+                "听法": mode_now,
+            }
+        resolved = resolve_key(mode_now, path, digest, raw_key=key_digest)
+        eff_key = resolved["有效键"]
+        key_path = resolved["路径成分"]
+        content_digest = resolved["内容摘要"]
+        listen_tag = resolved["听法"]
+
         ent = row(
             conn.execute(
                 "SELECT * FROM cache_entries WHERE project_id=? AND key_digest=? AND state='有效'",
-                (project_id, key_digest),
+                (project_id, eff_key),
             ).fetchone()
         )
         hit = bool(ent) and not force_miss
         cur = conn.execute(
-            "INSERT INTO jobs(project_id, change_id, kind, state, cache_hit, at) VALUES (?,?,?,?,?,?)",
-            (project_id, None, "命中判", "完成", "是" if hit else "否", now()),
+            "INSERT INTO jobs(project_id, change_id, kind, state, cache_hit, listen_mode, key_detail, at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (project_id, None, "命中判", "完成", "是" if hit else "否",
+             listen_tag, eff_key, now()),
         )
         jid = cur.lastrowid
+        new_entry_id = None
         if hit:
             conn.execute(
                 "UPDATE cache_entries SET hits=hits+1 WHERE id=?", (ent["id"],)
             )
-            detail = f"命中 {key_digest}"
+            new_hits = ent["hits"] + 1
+            detail = (
+                f"命中 [{listen_tag}] {eff_key} → 缓存格#{ent['id']}，击次 {ent['hits']}→{new_hits}"
+            )
         else:
-            fp = f"fp-{key_digest[-4:]}-{jid}"
+            fp = f"fp-{eff_key[-4:]}-{jid}"
             size = 100 + (jid % 50)
             depth = conn.execute(
                 "SELECT COUNT(*) AS c FROM cache_entries WHERE project_id=? AND state='有效'",
@@ -144,24 +225,45 @@ def decide_hit(project_id: int, key_digest: str, force_miss: bool = False) -> di
                     conn.execute(
                         "UPDATE cache_entries SET state='驱逐' WHERE id=?", (oldest["id"],)
                     )
-            conn.execute(
-                "INSERT INTO cache_entries(project_id, key_digest, artifact_fp, size_kb, hits, state, at) VALUES (?,?,?,?,0,'有效',?)",
-                (project_id, key_digest, fp, size, now()),
+            ecur = conn.execute(
+                "INSERT INTO cache_entries("
+                "project_id, key_digest, key_path, content_digest, listen_mode, "
+                "artifact_fp, size_kb, hits, state, at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (project_id, eff_key, key_path, content_digest, listen_tag,
+                 fp, size, 0, "有效", now()),
             )
+            new_entry_id = ecur.lastrowid
             conn.execute(
-                "INSERT INTO artifacts(project_id, job_id, name, fingerprint, size_kb, at) VALUES (?,?,?,?,?,?)",
-                (project_id, jid, f"out-{jid}.o", fp, size, now()),
+                "INSERT INTO artifacts(project_id, job_id, name, fingerprint, listen_mode, size_kb, at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (project_id, jid, f"out-{jid}.o", fp, listen_tag, size, now()),
             )
-            detail = f"未命中落缓存 {key_digest}"
+            detail = (
+                f"未命中落格 [{listen_tag}] {eff_key} → 新缓存格#{new_entry_id}，"
+                f"成员指纹 {fp}"
+            )
         conn.execute(
             "INSERT INTO events(project_id, kind, detail, at) VALUES (?,?,?,?)",
             (project_id, "命中判", detail, now()),
         )
+        depth_after = conn.execute(
+            "SELECT COUNT(*) AS c FROM cache_entries WHERE project_id=? AND state='有效'",
+            (project_id,),
+        ).fetchone()["c"]
         return {
             "结果": "完成",
             "命中": "是" if hit else "否",
             "任务ID": jid,
             "说明": detail,
+            "听法": listen_tag,
+            "当前拨杆": mode_now,
+            "有效键": eff_key,
+            "路径成分": key_path,
+            "内容摘要": content_digest,
+            "格ID": ent["id"] if hit else new_entry_id,
+            "新格": not hit,
+            "有效条数": depth_after,
         }
 
 
@@ -191,7 +293,7 @@ def invalidate(project_id: int, entry_id: int | None = None, key_digest: str | N
 def start_half(project_id: int, target: str) -> dict:
     with db() as conn:
         pol = row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
-        snap = f"max={pol['max_entries']};ttl={pol['ttl_min']}"
+        snap = f"max={pol['max_entries']};ttl={pol['ttl_min']};key_mode={pol.get('key_mode') or MODE_DIGEST}"
         cur = conn.execute(
             "INSERT INTO inflight(project_id, kind, target, state, policy_snap, at) VALUES (?,?,?,?,?,?)",
             (project_id, "半编", target, "进行中", snap, now()),
@@ -228,11 +330,12 @@ def list_inflight(project_id: int) -> list[dict]:
         )
 
 
-def list_events(project_id: int) -> list[dict]:
+def list_events(project_id: int, order: str = "desc") -> list[dict]:
+    direction = "ASC" if str(order).lower() == "asc" else "DESC"
     with db() as conn:
         return rows(
             conn.execute(
-                "SELECT * FROM events WHERE project_id=? ORDER BY id DESC LIMIT 50",
+                f"SELECT * FROM events WHERE project_id=? ORDER BY id {direction} LIMIT 200",
                 (project_id,),
             ).fetchall()
         )

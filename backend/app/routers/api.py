@@ -1,5 +1,5 @@
 from __future__ import annotations
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from pydantic import BaseModel
 from app.services import build as S
 
@@ -10,11 +10,15 @@ class ChangeIn(BaseModel):
     工程ID: int = 1
     路径: str
     摘要: str
+    模块ID: int | None = None
+    模块名: str = ""
 
 
 class HitIn(BaseModel):
     工程ID: int = 1
-    键摘要: str
+    键摘要: str = ""
+    路径: str | None = None
+    摘要: str | None = None
     强制未命中: bool = False
 
 
@@ -29,6 +33,7 @@ class PolicyIn(BaseModel):
     TTL分钟: int | None = None
     自动作废: str | None = None
     冻结: str | None = None
+    键听法: str | None = None
 
 
 class HalfStartIn(BaseModel):
@@ -73,7 +78,13 @@ def changes(工程ID: int = 1):
 
 @router.post("/变更加")
 def add_change(body: ChangeIn):
-    return S.add_change(body.工程ID, body.路径, body.摘要)
+    return S.add_change(
+        body.工程ID,
+        body.路径,
+        body.摘要,
+        module_id=body.模块ID,
+        module_name=body.模块名,
+    )
 
 
 @router.get("/编译队")
@@ -103,12 +114,19 @@ def policy_set(body: PolicyIn):
         ttl_min=body.TTL分钟,
         auto_invalidate=body.自动作废,
         freeze=body.冻结,
+        key_mode=body.键听法,
     )  # keys map inside service
 
 
 @router.post("/命中判")
 def hit(body: HitIn):
-    return S.decide_hit(body.工程ID, body.键摘要, body.强制未命中)
+    return S.decide_hit(
+        body.工程ID,
+        body.键摘要,
+        body.强制未命中,
+        path=body.路径,
+        digest=body.摘要,
+    )
 
 
 @router.post("/作废手")
@@ -132,8 +150,8 @@ def half_finish(body: HalfFinishIn):
 
 
 @router.get("/台账读")
-def events(工程ID: int = 1):
-    return {"列表": S.list_events(工程ID)}
+def events(工程ID: int = 1, order: str = "desc"):
+    return {"列表": S.list_events(工程ID, order=order)}
 
 
 @router.get("/对照屏")

@@ -1,10 +1,7 @@
 from __future__ import annotations
-from datetime import datetime, timezone
 from app.db import db, init_schema
-
-
-def now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+from app.services.common import now
+from app.services.keymode import MODE_DIGEST
 
 
 def seed_if_empty() -> None:
@@ -25,22 +22,31 @@ def seed_if_empty() -> None:
             ],
         )
         conn.execute(
-            "INSERT INTO policy(id, max_entries, ttl_min, auto_invalidate, freeze) VALUES (1, 8, 60, '是', '否')"
+            "INSERT INTO policy(id, max_entries, ttl_min, auto_invalidate, freeze, key_mode) "
+            "VALUES (1, 8, 60, '是', '否', ?)",
+            (MODE_DIGEST,),
         )
         conn.executemany(
-            "INSERT INTO cache_entries(id, project_id, key_digest, artifact_fp, size_kb, hits, state, at) VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO cache_entries("
+            "id, project_id, key_digest, key_path, content_digest, listen_mode, "
+            "artifact_fp, size_kb, hits, state, at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             [
-                (1, 1, "dig-core-01", "fp-a11", 420, 3, "有效", t),
-                (2, 1, "dig-util-02", "fp-b22", 180, 1, "有效", t),
-                (3, 2, "dig-edge-01", "fp-c33", 260, 0, "有效", t),
+                (1, 1, "dig-core-01", "", "dig-core-01", MODE_DIGEST,
+                 "fp-a11", 420, 3, "有效", t),
+                (2, 1, "dig-util-02", "", "dig-util-02", MODE_DIGEST,
+                 "fp-b22", 180, 1, "有效", t),
+                (3, 2, "dig-edge-01", "", "dig-edge-01", MODE_DIGEST,
+                 "fp-c33", 260, 0, "有效", t),
             ],
         )
         conn.executemany(
-            "INSERT INTO artifacts(id, project_id, job_id, name, fingerprint, size_kb, at) VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO artifacts(id, project_id, job_id, name, fingerprint, listen_mode, size_kb, at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
             [
-                (1, 1, None, "core.o", "fp-a11", 420, t),
-                (2, 1, None, "util.o", "fp-b22", 180, t),
-                (3, 2, None, "edge.o", "fp-c33", 260, t),
+                (1, 1, None, "core.o", "fp-a11", MODE_DIGEST, 420, t),
+                (2, 1, None, "util.o", "fp-b22", MODE_DIGEST, 180, t),
+                (3, 2, None, "edge.o", "fp-c33", MODE_DIGEST, 260, t),
             ],
         )
         conn.execute(
@@ -48,6 +54,6 @@ def seed_if_empty() -> None:
             (t,),
         )
         conn.execute(
-            "INSERT INTO events(project_id, kind, detail, at) VALUES (1, '种子', '初始缓存三格', ?)",
+            "INSERT INTO events(project_id, kind, detail, at) VALUES (1, '种子', '初始缓存三格；键听法默认只认摘要', ?)",
             (t,),
         )

@@ -26,7 +26,7 @@ export const api = {
   half: (id = 1) => req("/半编途?工程ID=" + id),
   halfStart: (body) => req("/半编途/起", { method: "POST", body: JSON.stringify(body) }),
   halfFinish: (body) => req("/半编途/收", { method: "POST", body: JSON.stringify(body) }),
-  events: (id = 1) => req("/台账读?工程ID=" + id),
+  events: (id = 1, order = "desc") => req("/台账读?工程ID=" + id + "&order=" + order),
   verify: (id = 1) => req("/对照屏?工程ID=" + id),
   setVerify: (body) => req("/对照屏", { method: "POST", body: JSON.stringify(body) }),
   fp: (body) => req("/指纹核", { method: "POST", body: JSON.stringify(body) }),
